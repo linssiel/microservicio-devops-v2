@@ -323,12 +323,134 @@ jobs:
           kubectl -n nodejs-app logs -l app=nodejs-app --tail=100 || true
 
   # ---------------------------------------------------------------
+  # 4c. DESPLIEGUE EN LA NUBE: AWS ECS Fargate (produccion)
+  #     Solo corre si los despliegues de staging (Compose y K8s) pasaron.
+  # ---------------------------------------------------------------
+  deploy-aws:
+    name: Despliegue produccion (AWS ECS Fargate)
+    runs-on: ubuntu-latest
+    needs: [build-image, deploy-compose, deploy-k8s]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    environment: production
+    # Evita dos despliegues a produccion al mismo tiempo (sin cancelar el que va a medias)
+    concurrency:
+      group: deploy-aws
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: read
+    env:
+      AWS_REGION: us-east-1
+      STACK_NAME: nodejs-app-prod
+      ECR_REPOSITORY: nodejs-app
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Verificar credenciales de AWS
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_SESSION_TOKEN: ${{ secrets.AWS_SESSION_TOKEN }}
+        run: |
+          if [ -z "$AWS_ACCESS_KEY_ID" ] || [ -z "$AWS_SECRET_ACCESS_KEY" ] || [ -z "$AWS_SESSION_TOKEN" ]; then
+            echo "::error::Faltan secrets de AWS (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN)."
+            echo "::error::En AWS Academy: Start Lab > AWS Details > AWS CLI: Show, y copia los 3 valores en los secrets del repo."
+            exit 1
+          fi
+
+      - name: Configurar credenciales de AWS
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # La imagen publicada en GHCR (por SHA) se copia a ECR, el registro de AWS
+      - name: Publicar imagen en Amazon ECR
+        run: |
+          ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+          REGISTRY_ECR="${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+          aws ecr describe-repositories --repository-names "$ECR_REPOSITORY" >/dev/null 2>&1 \
+            || aws ecr create-repository --repository-name "$ECR_REPOSITORY" \
+                 --image-scanning-configuration scanOnPush=true >/dev/null
+          aws ecr get-login-password | docker login --username AWS --password-stdin "$REGISTRY_ECR"
+          SOURCE="${{ needs.build-image.outputs.image }}:${{ github.sha }}"
+          TARGET="${REGISTRY_ECR}/${ECR_REPOSITORY}:${{ github.sha }}"
+          docker pull "$SOURCE"
+          docker tag "$SOURCE" "$TARGET"
+          docker push "$TARGET"
+          echo "ACCOUNT_ID=$ACCOUNT_ID" >> "$GITHUB_ENV"
+          echo "IMAGE_URI=$TARGET" >> "$GITHUB_ENV"
+
+      # Crea o actualiza TODO (ECS, balanceador, logs, metricas, alarmas) con CloudFormation
+      - name: Desplegar stack con CloudFormation
+        run: |
+          VPC_ID=$(aws ec2 describe-vpcs --filters Name=isDefault,Values=true \
+            --query 'Vpcs[0].VpcId' --output text)
+          SUBNETS=$(aws ec2 describe-subnets \
+            --filters "Name=vpc-id,Values=${VPC_ID}" Name=default-for-az,Values=true \
+            --query 'Subnets[].SubnetId' --output text | tr '\t' ',')
+          aws cloudformation deploy \
+            --stack-name "$STACK_NAME" \
+            --template-file aws/ecs-stack.yml \
+            --no-fail-on-empty-changeset \
+            --parameter-overrides \
+              "ImageUri=${IMAGE_URI}" \
+              "GitSha=${{ github.sha }}" \
+              "LabRoleArn=arn:aws:iam::${ACCOUNT_ID}:role/LabRole" \
+              "VpcId=${VPC_ID}" \
+              "SubnetIds=${SUBNETS}" \
+            --tags "GitSha=${{ github.sha }}" "Repository=${{ github.repository }}" "RunId=${{ github.run_id }}"
+
+      # Trazabilidad: la URL publica debe responder con el commit que acabamos de desplegar
+      - name: Verificar version desplegada (smoke test)
+        run: |
+          URL=$(aws cloudformation describe-stacks --stack-name "$STACK_NAME" \
+            --query "Stacks[0].Outputs[?OutputKey=='ServiceUrl'].OutputValue" --output text)
+          echo "URL: $URL"
+          for i in $(seq 1 30); do
+            BODY=$(curl -fsS --max-time 5 "$URL/health" || true)
+            echo "intento $i: $BODY"
+            if echo "$BODY" | grep -q "${{ github.sha }}"; then
+              echo "Version ${{ github.sha }} operativa en produccion"
+              curl -fsS -X POST "$URL/api/discount" -H 'Content-Type: application/json' \
+                -d '{"amount":100,"tier":"PREMIUM"}' | grep -q '"finalAmount":95'
+              {
+                echo "### Despliegue en AWS"
+                echo "- URL: $URL"
+                echo "- Commit: \`${{ github.sha }}\`"
+                echo "- Stack: \`$STACK_NAME\` (region $AWS_REGION)"
+              } >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::La version desplegada no respondio a tiempo"
+          exit 1
+
+      - name: Diagnostico si falla
+        if: failure()
+        run: |
+          aws ecs describe-services --cluster nodejs-app-cluster --services nodejs-app-service \
+            --query 'services[0].events[:8].message' --output text || true
+          aws cloudformation describe-stack-events --stack-name "$STACK_NAME" \
+            --query "StackEvents[?contains(ResourceStatus,'FAILED')].[LogicalResourceId,ResourceStatusReason]" \
+            --output text | head -20 || true
+
+  # ---------------------------------------------------------------
   # 5. ALERTA: si algo falla en main se abre un Issue automáticamente (IE3)
   # ---------------------------------------------------------------
   alert-on-failure:
     name: Alerta por fallo del pipeline
     runs-on: ubuntu-latest
-    needs: [test, dependency-scan, sonarcloud, build-image, deploy-compose, deploy-k8s]
+    needs: [test, dependency-scan, sonarcloud, build-image, deploy-compose, deploy-k8s, deploy-aws]
     if: failure() && github.event_name == 'push' && github.ref == 'refs/heads/main'
     permissions:
       issues: write

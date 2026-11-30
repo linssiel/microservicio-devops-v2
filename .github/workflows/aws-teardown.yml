@@ -1,0 +1,38 @@
+name: AWS - Apagar entorno (teardown)
+
+# Manual: elimina el stack de AWS y el repositorio ECR para no gastar creditos de Learner Lab.
+on:
+  workflow_dispatch:
+    inputs:
+      confirmar:
+        description: 'Escribe DESTRUIR para confirmar'
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: us-east-1
+  STACK_NAME: nodejs-app-prod
+  ECR_REPOSITORY: nodejs-app
+
+jobs:
+  teardown:
+    name: Eliminar recursos de AWS
+    runs-on: ubuntu-latest
+    if: github.event.inputs.confirmar == 'DESTRUIR'
+    steps:
+      - uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Eliminar stack de CloudFormation
+        run: |
+          aws cloudformation delete-stack --stack-name "$STACK_NAME"
+          aws cloudformation wait stack-delete-complete --stack-name "$STACK_NAME"
+
+      - name: Eliminar repositorio ECR
+        run: aws ecr delete-repository --repository-name "$ECR_REPOSITORY" --force || true
