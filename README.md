@@ -185,3 +185,147 @@ Referencias (Formato APA 7.ª ed.)   Anthropic. (2026). Claude [Modelo de lengua
 Al integrar este flujo de trabajo en mi microservicio, logré automatizar por completo el ciclo de vida del desarrollo, desde que subo un cambio a github hasta que el código queda validado, empaquetado y desplegado. La combinación de pruebas unitarias con control de cobertura, escaneos de seguridad (npm audit, Snyk y SonarCloud), contenerización segura y despliegues en entornos como Docker Compose y Kubernetes asegura que cada nueva versión sea estable, trazable y libre de vulnerabilidades conocidas antes de llegar a producción.
 
 Al construir este pipeline sin un compañero me hizo cambiar la forma en que veo el desarrollo de software. Al principio puede parecer que configurar tantas herramientas como los manifiestos de Kubernetes, las reglas de calidad o el Dockerfile sin permisos de administrador quita tiempo de programación, pero en la práctica es todo lo contrario. Cuando el flujo se detuvo por la vulnerabilidad en body-parser, entendí lo importante de tener estos filtros automáticos: es mucho mejor que el pipeline falle frente a mí en segundos a que un problema de seguridad o un error pase desapercibido. También me permitió comprender cómo se conectan las piezas en un entorno real. No se trata solo de escribir códigos que funcionen, sino de garantizar que sea reproducible, escalable y fácil de mantener a futuro (incluso apoyándome en herramientas como Dependabot para no quedarme atrás con las actualizaciones). Aunque fue un desafío integrar y depurar cada etapa sola (además de volver a hacerlo ya que la primera vez por motivos personales hice todo mal y me saque la nota minima), ver cómo un simple git push dispara todas las validaciones y levanta el servicio automáticamente me da mucha más seguridad y confianza en mi trabajo, lo cual tambien hace que me de cuenta que esta asignatura no es para nada compleja, es solo darse el tiempo de leer bien y darse el tiempo de entender lo que se solicita para hacer las actividades sin complicaciones.
+
+---
+
+# Evaluación Parcial N°3 — Observabilidad y Entornos Reales en DevOps
+
+> **Asignatura:** 007D Ingeniería DevOps (Duoc UC)  
+> **Integrante:** Ayline Rios Lepin  
+> **Extensión del repositorio:** [`microservicio-devops-v2`](https://github.com/linssiel/microservicio-devops-v2)
+
+---
+
+## 1. Monitoreo, Logging y Alertas (IE1)
+
+### 1.1. Observabilidad Local (Prometheus, Grafana y Loki)
+
+Mediante [`docker-compose.monitoring.yml`](docker-compose.monitoring.yml) se levanta el microservicio junto con **Prometheus**, **Grafana**, **Loki** y **Promtail**, validando carga real con [`scripts/generate-traffic.sh`](scripts/generate-traffic.sh):
+
+![Stack de Observabilidad Local con Docker Compose](docs/evidencias/ep3/2-docker-compose-observabilidad.png.png)
+
+Prometheus realiza *scraping* continuo sobre `http://node-app:3000/metrics` verificando ambos targets en estado `UP`:
+
+![Targets Activos en Prometheus](docs/evidencias/ep3/5-prometheus-targets.png.png)
+
+Los registros estructurados en JSON son recolectados por Promtail y almacenados en **Grafana Loki**, permitiendo inspeccionar método, ruta, código de estado HTTP y latencia (`duration_ms`):
+
+![Logs Estructurados JSON en Grafana Loki](docs/evidencias/ep3/4-loki-logs-json.png.png)
+
+Se configuraron 4 reglas de alerta en [`monitoring/prometheus/alerts.yml`](monitoring/prometheus/alerts.yml) (`AppCaida`, `TasaDeErrores5xxAlta`, `LatenciaP95Alta`, `MemoriaAlta`) y se comprobó su disparo (`FIRING`) al detener el contenedor de la aplicación:
+
+| Estado Normal (`inactive`) | Alerta Disparada (`firing`) |
+| :---: | :---: |
+| ![Reglas de Alerta en Prometheus (Estado Normal)](docs/evidencias/ep3/6-prometheus-alertas-ok.png.png) | ![Disparo de Alerta AppCaida en Prometheus](docs/evidencias/ep3/7-prometheus-alerta-firing.png.png) |
+
+### 1.2. Monitoreo y Alertas en Producción (AWS CloudWatch)
+
+En AWS, las tareas ECS Fargate envían sus logs al grupo `/ecs/nodejs-app` con retención de 7 días y filtros de métricas personalizados:
+
+![Grupo de Registros y Flujos Activos en CloudWatch Logs](docs/evidencias/ep3/15-cloudwatch-logs-grupo.jpg.png)
+
+Cada entrada de log en producción mantiene el formato JSON estructurado y la trazabilidad exacta del commit desplegado (`version: e9b81cd...`):
+
+![Logs Estructurados en JSON con Trazabilidad de Versión en CloudWatch](docs/evidencias/ep3/16-cloudwatch-logs-json-vivo.jpg.png)
+
+Se aprovisionaron **4 alarmas en CloudWatch** (`nodejs-app-sin-instancias-saludables`, `nodejs-app-cpu-alta`, `nodejs-app-errores-5xx` y `nodejs-app-errores-en-logs`) verificadas en estado `CORRECTO`:
+
+![Detalle y Umbrales de las 4 Alarmas en CloudWatch](docs/evidencias/ep3/17-cloudwatch-tabla-alarmas.png.png)
+
+![Alarmas de CloudWatch en Estado OK](docs/evidencias/ep3/14-cloudwatch-alarmas-ok.jpg.png)
+
+---
+
+## 2. Despliegue Orquestado en AWS ECS Fargate y Teardown (IE2)
+
+El despliegue en la nube se ejecuta de forma automatizada desde GitHub Actions empleando el rol IAM `LabRole`, registro privado en **Amazon ECR** y aprovisionamiento declarativo mediante **AWS CloudFormation**:
+
+![Configuración de Rol IAM LabRole en AWS](docs/evidencias/ep3/8-aws-iam-labrole.jpg.png)
+
+Tras superar pruebas unitarias, auditoría de dependencias, SonarCloud y despliegues simulados, el pipeline publica la imagen en ECR y despliega el servicio en **Amazon ECS Fargate**:
+
+![Pipeline CI/CD Completo en Verde hacia AWS ECS Fargate](docs/evidencias/ep3/12-pipeline-cicd-produccion-verde.png.png)
+
+El servicio `nodejs-app-service` opera con **2 de 2 tareas activas y saludables** detrás del Application Load Balancer:
+
+![Servicio Orquestado en AWS ECS Fargate con 2/2 Tareas Saludables](docs/evidencias/ep3/18-aws-ecs-servicio-activo.jpg.png)
+
+La petición HTTP directa al endpoint público `/health` del ALB confirma estado `UP` y coincidencia con el hash del commit desplegado:
+
+![Verificación de Salud y Trazabilidad en Producción (/health)](docs/evidencias/ep3/13-endpoint-health-produccion.png.png)
+
+### Apagado Controlado de Infraestructura (`aws-teardown.yml`)
+
+Para gestionar responsablemente los recursos cloud una vez finalizadas las pruebas, se implementó un workflow manual con confirmación explícita (`DESTRUIR`) que elimina la pila de CloudFormation y verifica que no queden recursos activos:
+
+| Ejecución de Teardown en Actions | Verificación Limpia en CloudFormation |
+| :---: | :---: |
+| ![Ejecución Exitosa del Apagado de Entorno (Teardown) en GitHub Actions](docs/evidencias/ep3/20-aws-teardown-workflow.png.png) | ![Confirmación de Eliminación de Infraestructura en AWS CloudFormation](docs/evidencias/ep3/21-cloudformation-entorno-limpio.png.png) |
+
+---
+
+## 3. Dashboards de Métricas Clave (IE3)
+
+### 3.1. Dashboard Local en Grafana (`Microservicio Node.js - Visión general`)
+Centraliza disponibilidad en tiempo real, versión activa, peticiones por ruta, errores HTTP 400/404, latencia por percentiles (`p50`, `p95`, `p99`), consumo de CPU y logs en vivo desde Loki:
+
+![Dashboard de Observabilidad en Grafana](docs/evidencias/ep3/3-grafana-dashboard.jpg.png)
+
+### 3.2. Dashboard en Producción en AWS CloudWatch (`nodejs-app-observability`)
+Integra consumo de CPU y memoria del servicio ECS, tráfico y respuestas HTTP (`RequestCount`, `2XX`, `4XX`) del ALB, junto con el estado en tiempo real de las 4 alarmas:
+
+![Dashboard Completo de Observabilidad en AWS CloudWatch](docs/evidencias/ep3/19-cloudwatch-dashboard-completo.png.png)
+
+---
+
+## 4. Políticas de Cumplimiento y Bloqueo del Pipeline (IE5 e IE6)
+
+El ciclo de vida del código incorpora políticas automatizadas mediante **Dependabot**, auditoría de paquetes y **SonarQube Cloud** (*Quality Gate* obligatorio) que interrumpen el pipeline ante cualquier falla crítica antes de tocar producción:
+
+![Historial de Workflows en GitHub Actions](docs/evidencias/ep3/1-actions-historial.png.png)
+
+En el commit `dd98887`, SonarQube Cloud detectó problemas de confiabilidad y seguridad en `scripts/generate-traffic.sh` y `.github/workflows/ci.yml`, marcando el *Quality Gate* como `FAILED`:
+
+![Issues de Calidad y Seguridad Detectados en SonarQube Cloud](docs/evidencias/ep3/11-sonarqube-issues-detectados.jpg.png)
+
+![Detalle de Falla en Quality Gate de SonarCloud](docs/evidencias/ep3/10-sonarcloud-quality-gate-failed.jpg.png)
+
+Como resultado, GitHub Actions **bloqueó automáticamente la ejecución**, cancelando los despliegues en Docker, Kubernetes y AWS ECS Fargate:
+
+![Pipeline Bloqueado por Quality Gate de SonarCloud](docs/evidencias/ep3/9-pipeline-bloqueado-sonarcloud.png.png)
+
+Al corregir las observaciones en el siguiente commit (`e9b81cd`), el *Quality Gate* aprobó y el flujo completó el despliegue a producción.
+
+---
+
+## 5. Integración en el Pipeline CI/CD y Toma de Decisiones Técnicas (IE4)
+
+| Etapa / Herramienta | Señal / Métrica Obtenida | Decisión Técnica Habilitada |
+| :--- | :--- | :--- |
+| **Pruebas Unitarias + Cobertura** | Porcentaje de cobertura y éxito en Node.js 20.x y 22.x | Validar compatibilidad entre versiones LTS antes de construir la imagen Docker. |
+| **SonarQube Cloud (Quality Gate)** | Bugs, vulnerabilidades, deuda técnica y *security hotspots* | **Bloqueo preventivo (Go/No-Go):** impedir que código defectuoso o inseguro llegue a producción. |
+| **Despliegue Simulado (`compose` / `kind`)** | Arranque saludable (`/health`) antes del despliegue cloud | Detectar errores de configuración de contenedores o manifiestos sin consumir créditos de AWS. |
+| **Prometheus + Grafana + Loki** | Latencia `p50/p95/p99`, tasa de errores por ruta y logs JSON | Identificar cuellos de botella por endpoint y depurar errores `400/404` mediante correlación de logs. |
+| **CloudWatch Metrics + Alarmas** | `HealthyHostCount`, `CPUUtilization`, `HTTPCode_Target_5XX_Count` | Detectar degradación del servicio en ECS Fargate, evaluar escalamiento y activar recuperación automática. |
+| **Workflow Teardown** | Estado de pilas en CloudFormation | Optimizar costos eliminando infraestructura cloud al finalizar las pruebas. |
+
+---
+
+## 6. Declaración de Uso de Inteligencia Artificial (EP3)
+
+En el desarrollo de esta tercera evaluación se utilizaron herramientas de inteligencia artificial generativa como apoyo técnico y de redacción, manteniendo en todo momento la supervisión, validación y autoría sobre el resultado final, conforme a las directrices de Duoc UC (`https://bibliotecas.duoc.cl/ia`):
+
+* **Claude (Anthropic):** Se utilizó como asistente técnico para diseñar las plantillas de CloudFormation (`aws/`), instrumentar el endpoint `/metrics` y los logs JSON estructurados, configurar el stack de Prometheus, Grafana y Loki, y depurar incidencias durante la automatización del pipeline.
+* **Gemini (Google):** Se empleó como apoyo en la resolución de errores en el despliegue cloud, organización de las evidencias visuales, síntesis de información técnica y revisión de estructura para la documentación final.
+
+**Referencias (Formato APA 7.ª ed.):**
+* Anthropic. (2026). *Claude* [Modelo de lenguaje de gran tamaño]. https://claude.ai/
+* Google. (2026). *Gemini* [Modelo de lenguaje de gran tamaño]. https://gemini.google.com/
+
+---
+
+## 7. Conclusiones y Reflexión Individual (EP3)
+
+Con esta extensión logré llevar el microservicio desde un pipeline de validación local hacia un entorno real en la nube con **AWS ECS Fargate**, incorporando observabilidad completa tanto en local (Prometheus, Grafana y Loki) como en producción (CloudWatch Logs, métricas, dashboards y alarmas). Además, comprobé en la práctica cómo las políticas de calidad y seguridad en SonarQube Cloud bloquean automáticamente el despliegue cuando existen hallazgos críticos y cómo gestionar responsablemente los recursos cloud mediante un flujo automatizado de apagado (*teardown*).
+
+En esta tercera etapa me di cuenta de que desplegar una aplicación en la nube es solo la mitad del trabajo, lo verdaderamente importante es poder ver qué está pasando adentro en tiempo real. Configurar Prometheus, Loki y CloudWatch me permitió entender cómo las métricas de latencia, los códigos de error y los logs estructurados con el hash del commit sirven para tomar decisiones rápidas sin adivinar dónde está fallando el sistema. También me quedó claro lo importante que es tener reglas estrictas en SonarCloud que frenen el flujo antes de tocar AWS, y la responsabilidad de apagar la infraestructura al terminar las pruebas para no malgastar recursos y lo importante de hacer las actividades con tiempo.
