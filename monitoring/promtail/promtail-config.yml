@@ -1,0 +1,29 @@
+# Promtail: lee los logs de los contenedores Docker y los envía a Loki
+server:
+  http_listen_port: 9080
+
+positions:
+  filename: /tmp/positions.yaml
+
+clients:
+  - url: http://loki:3100/loki/api/v1/push
+
+scrape_configs:
+  - job_name: docker
+    docker_sd_configs:
+      - host: unix:///var/run/docker.sock
+        refresh_interval: 5s
+    relabel_configs:
+      # Etiqueta "service" = nombre del servicio de docker compose
+      - source_labels: ["__meta_docker_container_label_com_docker_compose_service"]
+        target_label: service
+      - source_labels: ["__meta_docker_container_name"]
+        regex: "/(.*)"
+        target_label: container
+    pipeline_stages:
+      # Nuestros logs son JSON: se extrae "level" para poder filtrar por nivel
+      - json:
+          expressions:
+            level: level
+      - labels:
+          level:

@@ -1,0 +1,11 @@
+# Le dice a Grafana que cargue los dashboards JSON de esta carpeta
+apiVersion: 1
+
+providers:
+  - name: nodejs-app
+    folder: Microservicio
+    type: file
+    disableDeletion: false
+    updateIntervalSeconds: 30
+    options:
+      path: /var/lib/grafana/dashboards

@@ -1,0 +1,39 @@
+# Reglas de alerta: se ven en Prometheus -> pestaña "Alerts" (http://localhost:9090/alerts)
+groups:
+  - name: nodejs-app
+    rules:
+      - alert: AppCaida
+        expr: up{job="nodejs-app"} == 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "El microservicio no responde"
+          description: "Prometheus no puede consultar /metrics de {{ $labels.instance }} hace más de 30s."
+
+      - alert: TasaDeErrores5xxAlta
+        expr: |
+          sum(rate(http_requests_total{status_code=~"5.."}[1m]))
+            / clamp_min(sum(rate(http_requests_total[1m])), 0.001) > 0.05
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Más del 5% de las peticiones terminan en error 5xx"
+
+      - alert: LatenciaP95Alta
+        expr: |
+          histogram_quantile(0.95, sum(rate(http_request_duration_seconds_bucket[1m])) by (le)) > 0.5
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "La latencia p95 supera 500 ms"
+
+      - alert: MemoriaAlta
+        expr: process_resident_memory_bytes{job="nodejs-app"} > 200 * 1024 * 1024
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "El proceso usa más de 200 MB de memoria"
