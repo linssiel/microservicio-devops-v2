@@ -188,7 +188,7 @@ Al construir este pipeline sin un compañero me hizo cambiar la forma en que veo
 
 ---
 
-# Evaluación Parcial N°3 — Observabilidad y Entornos Reales en DevOps
+# Evaluación Parcial N°3 
 
 > **Asignatura:** 007D Ingeniería DevOps (Duoc UC)  
 > **Integrante:** Ayline Rios Lepin  
