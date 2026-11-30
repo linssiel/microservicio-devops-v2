@@ -11,7 +11,7 @@ END=$((SECONDS + DURATION))
 
 echo "Generando tráfico en ${BASE_URL} durante ${DURATION}s (Ctrl+C para detener)..."
 
-while [ "$SECONDS" -lt "$END" ]; do
+while [[ "$SECONDS" -lt "$END" ]]; do
   # Peticiones correctas
   curl -s -o /dev/null "${BASE_URL}/health"
   curl -s -o /dev/null -X POST "${BASE_URL}/api/discount" \
@@ -22,7 +22,7 @@ while [ "$SECONDS" -lt "$END" ]; do
     -d '{"customerEmail":"cliente@duoc.cl","items":[{"sku":"A1","quantity":1,"price":10}]}'
 
   # Errores 400 y 404 (aparecen en el panel de errores y en los logs como warn)
-  if [ $((RANDOM % 3)) -eq 0 ]; then
+  if [[ $((RANDOM % 3)) -eq 0 ]]; then
     curl -s -o /dev/null -X POST "${BASE_URL}/api/discount" \
       -H 'Content-Type: application/json' -d '{"amount":"abc","tier":"VIP"}'
     curl -s -o /dev/null "${BASE_URL}/ruta-que-no-existe"
