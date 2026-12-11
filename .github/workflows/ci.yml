@@ -1,0 +1,543 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  # ---------------------------------------------------------------
+  # 1. PRUEBAS UNITARIAS + COBERTURA (IE2)
+  # ---------------------------------------------------------------
+  test:
+    name: Pruebas unitarias + cobertura (Node ${{ matrix.node-version }})
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+      checks: write
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: [20.x, 22.x]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+
+      - name: Instalar dependencias (reproducible)
+        run: npm ci
+
+      # Falla si algún test falla o si la cobertura baja de los umbrales de jest.config.js
+      - name: Ejecutar pruebas con cobertura (quality gate)
+        run: npm run test:ci
+
+      - name: Subir reporte de cobertura
+        if: always() && matrix.node-version == '22.x'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: coverage-html
+          path: coverage/
+          retention-days: 14
+
+      - name: Subir resultados JUnit
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: junit-${{ matrix.node-version }}
+          path: reports/junit.xml
+          retention-days: 7
+
+      - name: Comentar cobertura en el PR
+        if: github.event_name == 'pull_request' && matrix.node-version == '22.x' && github.event.pull_request.head.repo.full_name == github.repository
+        uses: MishaKav/jest-coverage-comment@f60ef1424e21d4c96b96db6308591f91f2bf4f60 # main
+        with:
+          coverage-summary-path: ./coverage/coverage-summary.json
+          title: Reporte de cobertura Jest
+          summary-title: Resumen
+          badge-title: Cobertura
+          junitxml-path: ./reports/junit.xml
+
+  # ---------------------------------------------------------------
+  # 2. SEGURIDAD (IE3): dependencias (npm audit + Snyk) y código (SonarCloud)
+  #    Cualquier hallazgo sobre el umbral BLOQUEA el pipeline.
+  # ---------------------------------------------------------------
+  dependency-scan:
+    name: Escaneo de dependencias
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22.x
+          cache: npm
+
+      - run: npm ci
+
+      # Sin token: bloquea ante vulnerabilidades HIGH o CRITICAL en producción
+      - name: npm audit (bloqueante)
+        run: npm audit --omit=dev --audit-level=high
+
+      # Snyk: bloquea ante vulnerabilidades HIGH o superiores (requiere secreto SNYK_TOKEN)
+      - name: Snyk test (bloqueante)
+        uses: snyk/actions/node@11b673cfb4b0dc0d860a1323caa199d54950dcce # master
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+        with:
+          args: --severity-threshold=high
+
+      - name: Snyk monitor (snapshot histórico)
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        uses: snyk/actions/node@11b673cfb4b0dc0d860a1323caa199d54950dcce # master
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+        with:
+          command: monitor
+
+  sonarcloud:
+    name: Análisis de código (SonarCloud)
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Descargar cobertura
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: coverage-html
+          path: coverage/
+
+      # sonar.qualitygate.wait=true: el job falla si el Quality Gate no se aprueba
+      - name: SonarCloud Scan
+        uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        with:
+          args: >
+            -Dsonar.qualitygate.wait=true
+            -Dsonar.projectVersion=${{ github.sha }}
+
+  # ---------------------------------------------------------------
+  # 3. CONSTRUCCIÓN DE IMAGEN DOCKER (IE1) + publicación en GHCR
+  # ---------------------------------------------------------------
+  build-image:
+    name: Construir y publicar imagen Docker
+    runs-on: ubuntu-latest
+    needs: [test, dependency-scan, sonarcloud]
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    outputs:
+      image: ${{ steps.vars.outputs.image }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      # GHCR exige nombres en minúsculas
+      - name: Definir nombre de imagen
+        id: vars
+        run: echo "image=${REGISTRY}/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      # Imagen etiquetada con el SHA del commit => trazabilidad commit -> imagen
+      - name: Metadatos de imagen (tags y labels OCI)
+        id: meta
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
+        with:
+          images: ${{ steps.vars.outputs.image }}
+          tags: |
+            type=sha,format=long,prefix=
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Construir imagen
+        id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          push: false
+          load: true
+          tags: ${{ steps.vars.outputs.image }}:${{ github.sha }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: GIT_SHA=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # Prueba de humo de la imagen construida, antes de publicarla
+      - name: Probar contenedor construido
+        run: |
+          docker run -d --name smoke -p 3000:3000 "${{ steps.vars.outputs.image }}:${{ github.sha }}"
+          for i in $(seq 1 15); do
+            curl -fsS http://localhost:3000/health && break || sleep 2
+          done
+          curl -fsS http://localhost:3000/health | grep -q "${{ github.sha }}"
+          docker rm -f smoke
+
+      - name: Login en GHCR
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publicar imagen
+        id: push
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: GIT_SHA=${{ github.sha }}
+          cache-from: type=gha
+
+      # Atestación de procedencia: certifica qué commit/workflow generó la imagen
+      - name: Atestación de procedencia
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-name: ${{ steps.vars.outputs.image }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
+  # ---------------------------------------------------------------
+  # 3b. PRUEBAS DE ACEPTACIÓN (HTTP / healthcheck) sobre la imagen construida
+  #     Corre en push a main/develop y en PR hacia main/develop.
+  #     needs: hereda el bloqueo de seguridad y calidad (tests, npm audit/Snyk, SonarCloud).
+  #     Si cualquier criterio falla, este job falla y deploy-aws NO se ejecuta.
+  # ---------------------------------------------------------------
+  acceptance-tests:
+    name: Pruebas de aceptación (HTTP / healthcheck)
+    runs-on: ubuntu-latest
+    needs: [test, dependency-scan, sonarcloud, build-image]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Construir imagen para aceptación
+        run: docker build --build-arg GIT_SHA="${{ github.sha }}" -t nodejs-app:acceptance .
+
+      - name: Levantar contenedor
+        run: docker run -d --name acceptance -p 3000:3000 nodejs-app:acceptance
+
+      - name: Esperar healthcheck
+        run: |
+          for i in $(seq 1 20); do
+            if curl -fsS http://localhost:3000/health > /dev/null; then
+              echo "Servicio saludable (intento $i)"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::El servicio no respondió /health a tiempo"
+          exit 1
+
+      - name: Criterios de aceptación HTTP
+        run: |
+          BASE=http://localhost:3000
+          JSON='Content-Type: application/json'
+          status() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
+          fail() { echo "::error::Criterio de aceptación fallido: $1"; exit 1; }
+
+          # CA1: healthcheck responde 200, estado UP y versión = commit que disparó el pipeline
+          [ "$(status "$BASE/health")" = "200" ] || fail "GET /health debe responder 200"
+          curl -fsS "$BASE/health" | grep -q '"status":"UP"' || fail "/health debe informar status UP"
+          curl -fsS "$BASE/health" | grep -q "${{ github.sha }}" || fail "/health debe exponer el SHA del commit"
+
+          # CA2: cálculo de descuento correcto (PREMIUM 100 => 95)
+          curl -fsS -X POST "$BASE/api/discount" -H "$JSON" \
+            -d '{"amount":100,"tier":"PREMIUM"}' | grep -q '"finalAmount":95' \
+            || fail "POST /api/discount debe calcular finalAmount 95"
+
+          # CA3: entrada inválida se rechaza con 400
+          [ "$(status -X POST "$BASE/api/discount" -H "$JSON" -d '{"amount":-5,"tier":"PREMIUM"}')" = "400" ] \
+            || fail "POST /api/discount con monto negativo debe responder 400"
+
+          # CA4: validación de órdenes (válida e inválida)
+          curl -fsS -X POST "$BASE/api/validate-order" -H "$JSON" \
+            -d '{"customerEmail":"cliente@example.com","items":[{"sku":"A1","quantity":2,"price":10}]}' \
+            | grep -q '"valid":true' || fail "Orden válida debe responder valid:true"
+          curl -fsS -X POST "$BASE/api/validate-order" -H "$JSON" -d '{}' \
+            | grep -q '"valid":false' || fail "Orden vacía debe responder valid:false"
+
+          # CA5: ruta inexistente => 404 y endpoint de métricas disponible
+          [ "$(status "$BASE/ruta-inexistente")" = "404" ] || fail "Ruta inexistente debe responder 404"
+          [ "$(status "$BASE/metrics")" = "200" ] || fail "GET /metrics debe responder 200"
+
+          echo "Todos los criterios de aceptación se cumplen"
+
+      - name: Logs del contenedor si falla
+        if: failure()
+        run: docker logs acceptance || true
+
+      - name: Limpiar
+        if: always()
+        run: docker rm -f acceptance || true
+
+  # ---------------------------------------------------------------
+  # 4. DESPLIEGUE AUTOMÁTICO EN ENTORNO SIMULADO (IE4)
+  #    4a. Docker Compose (staging)
+  # ---------------------------------------------------------------
+  deploy-compose:
+    name: Despliegue simulado (Docker Compose)
+    runs-on: ubuntu-latest
+    needs: build-image
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    environment: staging
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Desplegar con Docker Compose
+        run: |
+          export IMAGE="${{ needs.build-image.outputs.image }}:${{ github.sha }}"
+          docker compose pull
+          docker compose up -d --no-build --wait --wait-timeout 60
+
+      - name: Smoke tests y verificación de trazabilidad
+        run: |
+          curl -fsS http://localhost:3000/health | tee health.json
+          # La versión desplegada debe ser exactamente el commit que disparó el pipeline
+          grep -q "${{ github.sha }}" health.json
+          curl -fsS -X POST http://localhost:3000/api/discount \
+            -H 'Content-Type: application/json' \
+            -d '{"amount":100,"tier":"PREMIUM"}' | grep -q '"finalAmount":95'
+
+      - name: Logs del despliegue
+        if: always()
+        run: docker compose logs --no-color
+
+      - name: Limpiar entorno
+        if: always()
+        run: docker compose down -v
+
+  # 4b. Kubernetes (clúster kind efímero dentro del runner)
+  deploy-k8s:
+    name: Despliegue simulado (Kubernetes / kind)
+    runs-on: ubuntu-latest
+    needs: build-image
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    environment: staging
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Crear clúster kind
+        uses: helm/kind-action@ef37e7f390d99f746eb8b610417061a60e82a6cc # v1
+        with:
+          cluster_name: staging
+
+      - name: Cargar imagen publicada en el clúster
+        run: |
+          IMAGE="${{ needs.build-image.outputs.image }}:${{ github.sha }}"
+          docker pull "$IMAGE"
+          kind load docker-image "$IMAGE" --name staging
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
+
+      - name: Aplicar manifiestos
+        run: |
+          kubectl apply -f k8s/namespace.yaml
+          kubectl apply -f k8s/
+          # Inyecta la imagen exacta (SHA) => despliegue trazable
+          kubectl -n nodejs-app set image deployment/nodejs-app app="$IMAGE"
+          kubectl -n nodejs-app annotate deployment/nodejs-app \
+            kubernetes.io/change-cause="commit ${{ github.sha }} (run ${{ github.run_id }})" --overwrite
+
+      - name: Esperar rollout
+        run: kubectl -n nodejs-app rollout status deployment/nodejs-app --timeout=120s
+
+      - name: Smoke test
+        run: |
+          kubectl -n nodejs-app port-forward svc/nodejs-app 8080:80 &
+          sleep 5
+          curl -fsS http://localhost:8080/health | grep -q "${{ github.sha }}"
+          kubectl -n nodejs-app get pods,svc,hpa
+
+      - name: Diagnóstico si falla
+        if: failure()
+        run: |
+          kubectl -n nodejs-app describe pods || true
+          kubectl -n nodejs-app logs -l app=nodejs-app --tail=100 || true
+
+  # ---------------------------------------------------------------
+  # 4c. DESPLIEGUE EN LA NUBE: AWS ECS Fargate (produccion)
+  #     Solo corre si pasaron las pruebas de aceptación y los despliegues de staging (Compose y K8s).
+  # ---------------------------------------------------------------
+  deploy-aws:
+    name: Despliegue produccion (AWS ECS Fargate)
+    runs-on: ubuntu-latest
+    needs: [build-image, acceptance-tests, deploy-compose, deploy-k8s]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    environment: production
+    # Evita dos despliegues a produccion al mismo tiempo (sin cancelar el que va a medias)
+    concurrency:
+      group: deploy-aws
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: read
+    env:
+      AWS_REGION: us-east-1
+      STACK_NAME: nodejs-app-prod
+      ECR_REPOSITORY: nodejs-app
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Verificar credenciales de AWS
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_SESSION_TOKEN: ${{ secrets.AWS_SESSION_TOKEN }}
+        run: |
+          if [ -z "$AWS_ACCESS_KEY_ID" ] || [ -z "$AWS_SECRET_ACCESS_KEY" ] || [ -z "$AWS_SESSION_TOKEN" ]; then
+            echo "::error::Faltan secrets de AWS (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN)."
+            echo "::error::En AWS Academy: Start Lab > AWS Details > AWS CLI: Show, y copia los 3 valores en los secrets del repo."
+            exit 1
+          fi
+
+      - name: Configurar credenciales de AWS
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # La imagen publicada en GHCR (por SHA) se copia a ECR, el registro de AWS
+      - name: Publicar imagen en Amazon ECR
+        run: |
+          ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+          REGISTRY_ECR="${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+          aws ecr describe-repositories --repository-names "$ECR_REPOSITORY" >/dev/null 2>&1 \
+            || aws ecr create-repository --repository-name "$ECR_REPOSITORY" \
+                 --image-scanning-configuration scanOnPush=true >/dev/null
+          aws ecr get-login-password | docker login --username AWS --password-stdin "$REGISTRY_ECR"
+          SOURCE="${{ needs.build-image.outputs.image }}:${{ github.sha }}"
+          TARGET="${REGISTRY_ECR}/${ECR_REPOSITORY}:${{ github.sha }}"
+          docker pull "$SOURCE"
+          docker tag "$SOURCE" "$TARGET"
+          docker push "$TARGET"
+          echo "ACCOUNT_ID=$ACCOUNT_ID" >> "$GITHUB_ENV"
+          echo "IMAGE_URI=$TARGET" >> "$GITHUB_ENV"
+
+      # Crea o actualiza TODO (ECS, balanceador, logs, metricas, alarmas) con CloudFormation
+      - name: Desplegar stack con CloudFormation
+        run: |
+          VPC_ID=$(aws ec2 describe-vpcs --filters Name=isDefault,Values=true \
+            --query 'Vpcs[0].VpcId' --output text)
+          SUBNETS=$(aws ec2 describe-subnets \
+            --filters "Name=vpc-id,Values=${VPC_ID}" Name=default-for-az,Values=true \
+            --query 'Subnets[].SubnetId' --output text | tr '\t' ',')
+          aws cloudformation deploy \
+            --stack-name "$STACK_NAME" \
+            --template-file aws/ecs-stack.yml \
+            --no-fail-on-empty-changeset \
+            --parameter-overrides \
+              "ImageUri=${IMAGE_URI}" \
+              "GitSha=${{ github.sha }}" \
+              "LabRoleArn=arn:aws:iam::${ACCOUNT_ID}:role/LabRole" \
+              "VpcId=${VPC_ID}" \
+              "SubnetIds=${SUBNETS}" \
+            --tags "GitSha=${{ github.sha }}" "Repository=${{ github.repository }}" "RunId=${{ github.run_id }}"
+
+      # Trazabilidad: la URL publica debe responder con el commit que acabamos de desplegar
+      - name: Verificar version desplegada (smoke test)
+        run: |
+          URL=$(aws cloudformation describe-stacks --stack-name "$STACK_NAME" \
+            --query "Stacks[0].Outputs[?OutputKey=='ServiceUrl'].OutputValue" --output text)
+          echo "URL: $URL"
+          for i in $(seq 1 30); do
+            BODY=$(curl -fsS --max-time 5 "$URL/health" || true)
+            echo "intento $i: $BODY"
+            if echo "$BODY" | grep -q "${{ github.sha }}"; then
+              echo "Version ${{ github.sha }} operativa en produccion"
+              curl -fsS -X POST "$URL/api/discount" -H 'Content-Type: application/json' \
+                -d '{"amount":100,"tier":"PREMIUM"}' | grep -q '"finalAmount":95'
+              {
+                echo "### Despliegue en AWS"
+                echo "- URL: $URL"
+                echo "- Commit: \`${{ github.sha }}\`"
+                echo "- Stack: \`$STACK_NAME\` (region $AWS_REGION)"
+              } >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::La version desplegada no respondio a tiempo"
+          exit 1
+
+      - name: Diagnostico si falla
+        if: failure()
+        run: |
+          aws ecs describe-services --cluster nodejs-app-cluster --services nodejs-app-service \
+            --query 'services[0].events[:8].message' --output text || true
+          aws cloudformation describe-stack-events --stack-name "$STACK_NAME" \
+            --query "StackEvents[?contains(ResourceStatus,'FAILED')].[LogicalResourceId,ResourceStatusReason]" \
+            --output text | head -20 || true
+
+  # ---------------------------------------------------------------
+  # 5. ALERTA: si algo falla en main se abre un Issue automáticamente (IE3)
+  # ---------------------------------------------------------------
+  alert-on-failure:
+    name: Alerta por fallo del pipeline
+    runs-on: ubuntu-latest
+    needs: [test, dependency-scan, sonarcloud, build-image, acceptance-tests, deploy-compose, deploy-k8s, deploy-aws]
+    if: failure() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      issues: write
+    steps:
+      - name: Crear Issue de alerta
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh issue create --repo "${{ github.repository }}" \
+            --title "Pipeline fallido en main (${GITHUB_SHA::7})" \
+            --label "ci-failure" \
+            --body "El pipeline falló (análisis de seguridad, pruebas, build o despliegue).
+          Commit: ${{ github.sha }}
+          Ejecución: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+          || gh issue create --repo "${{ github.repository }}" \
+            --title "Pipeline fallido en main (${GITHUB_SHA::7})" \
+            --body "Ejecución: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"

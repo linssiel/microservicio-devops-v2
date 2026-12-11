@@ -1,0 +1,18 @@
+apiVersion: networking.istio.io/v1
+kind: Gateway
+metadata:
+  name: nodejs-app-gateway
+  namespace: nodejs-app
+  labels:
+    app: nodejs-app
+spec:
+  # Usa el ingress gateway por defecto instalado por istioctl (istio-system)
+  selector:
+    istio: ingressgateway
+  servers:
+    - port:
+        number: 80
+        name: http
+        protocol: HTTP
+      hosts:
+        - "*"
